@@ -26,6 +26,8 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiNetworkSpecifier
+import android.content.SharedPreferences
 import android.os.*
 import android.speech.tts.TextToSpeech
 import androidx.media3.common.C
@@ -48,7 +50,21 @@ import java.util.Locale
 import kotlin.concurrent.thread
 
 class AdasService : Service(), LocationListener {
-    companion object { @Volatile var status = "Đang tắt" }
+    companion object {
+        @Volatile var status = "Đang tắt"
+        @Volatile var logText = ""
+        private val logBuf = ArrayDeque<String>()
+
+        /** Nhật ký kết nối, hiện ở màn hình chính để biết lỗi nằm ở đâu. */
+        fun addLog(msg: String) {
+            synchronized(logBuf) {
+                val t = java.text.SimpleDateFormat("HH:mm:ss", Locale.US).format(java.util.Date())
+                logBuf.addLast("$t $msg")
+                while (logBuf.size > 120) logBuf.removeFirst()
+                logText = logBuf.joinToString("\n")
+            }
+        }
+    }
 
     private val main = Handler(Looper.getMainLooper())
     private val worker = HandlerThread("ai").apply { start() }
@@ -65,6 +81,12 @@ class AdasService : Service(), LocationListener {
     private val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 80)
     private var wake: PowerManager.WakeLock? = null
     private var url = ""
+    private lateinit var prefs: SharedPreferences
+    @Volatile private var camNet: Network? = null
+    private var cachedUrl: String? = null
+    private var cachedAt = 0L
+    private var probeFailAt = 0L
+    @Volatile private var probing = false
     @Volatile private var speed = -1f
     @Volatile private var lastFrame = 0L
     @Volatile private var lastGps = 0L
@@ -84,10 +106,12 @@ class AdasService : Service(), LocationListener {
         wake = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "adas:run").apply { acquire(12 * 3600_000L) }
 
-        val prefs = getSharedPreferences("adas", MODE_PRIVATE)
+        prefs = getSharedPreferences("adas", MODE_PRIVATE)
         url = prefs.getString("url", "rtsp://192.168.169.1:554")!!
         defaultLimit = prefs.getInt("limit", 80)
         brain = Brain(defaultLimit) { text, urgent -> main.post { say(text, urgent) } }
+        brain.on = { key -> prefs.getBoolean(key, true) }
+        addLog("Bật cảnh báo")
         signThread.execute {
             try { signs = Signs(asset("signs.onnx")) }
             catch (e: Exception) { main.post { show("Lỗi nạp mô hình biển báo: ${e.message}") } }
@@ -108,24 +132,49 @@ class AdasService : Service(), LocationListener {
         gps()
         cm = getSystemService(ConnectivityManager::class.java)
         // Wi-Fi camera không có Internet: ép app dùng Wi-Fi, 5G vẫn chạy cho app khác
-        cm.requestNetwork(NetworkRequest.Builder()
+        val ssid = prefs.getString("ssid", "")!!.trim()
+        val req = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(), net)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        if (ssid.isNotEmpty()) {
+            // Có tên Wi-Fi (quét QR hoặc nhập tay): app tự nối vào Wi-Fi của camera, điện thoại hỏi bạn một lần
+            val pass = prefs.getString("pass", "")!!
+            var okSpec = true
+            try {
+                val spec = WifiNetworkSpecifier.Builder().setSsid(ssid)
+                if (pass.isNotEmpty()) spec.setWpa2Passphrase(pass)
+                req.setNetworkSpecifier(spec.build())
+            } catch (e: Exception) { okSpec = false; addLog("Tên hoặc mật khẩu Wi-Fi không hợp lệ (mật khẩu phải từ 8 ký tự): ${e.message}") }
+            if (okSpec) {
+                addLog("Xin nối Wi-Fi $ssid, hãy bấm Kết nối nếu điện thoại hỏi")
+                cm.requestNetwork(req.build(), net, 90000)
+                show("Đang nối Wi-Fi $ssid")
+            } else {
+                cm.requestNetwork(req.build(), net)
+                show("Đang chờ Wi-Fi camera")
+            }
+        } else {
+            addLog("Chưa có tên Wi-Fi camera, dùng Wi-Fi điện thoại đang nối")
+            cm.requestNetwork(req.build(), net)
+            show("Đang chờ Wi-Fi camera")
+        }
         main.postDelayed(watchdog, 10000)
-        show("Đang chờ Wi-Fi camera")
         return START_NOT_STICKY
     }
 
     private val net = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(n: Network) { cm.bindProcessToNetwork(n); main.post { connect() } }
-        override fun onLost(n: Network) { cm.bindProcessToNetwork(null); main.post { release(); show("Mất Wi-Fi camera"); say("Mất kết nối camera", false) } }
+        override fun onAvailable(n: Network) { camNet = n; cm.bindProcessToNetwork(n); addLog("Đã nối Wi-Fi camera"); main.post { connect() } }
+        override fun onUnavailable() { addLog("Không nối được Wi-Fi camera (bị từ chối, sai mật khẩu hoặc hết giờ)"); main.post { show("Không nối được Wi-Fi camera") } }
+        override fun onLost(n: Network) { camNet = null; cm.bindProcessToNetwork(null); addLog("Mất Wi-Fi camera"); main.post { release(); show("Mất Wi-Fi camera"); say("Mất kết nối camera", false) } }
     }
 
     private val watchdog = object : Runnable {
         override fun run() {
             val now = SystemClock.elapsedRealtime()
             if (now - lastGps > 5000) speed = -1f
-            if (player != null && now - lastFrame > 8000) { show("Không có hình, kết nối lại"); connect() }
+            val lim = prefs.getInt("limit", 80)
+            if (lim != defaultLimit) { if (brain.limit == defaultLimit) brain.limit = lim; defaultLimit = lim }
+            if (player != null && !probing && now - lastFrame > 8000) { show("Không có hình, kết nối lại"); addLog("Không có hình 8 giây, nối lại"); connect() }
             main.postDelayed(this, 4000)
         }
     }
@@ -148,24 +197,57 @@ class AdasService : Service(), LocationListener {
             .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
         p.setVideoSurface(r.surface)
         p.addListener(object : Player.Listener {
-            override fun onPlayerError(e: PlaybackException) { show("Lỗi video: ${e.errorCodeName}") }
+            override fun onPlayerError(e: PlaybackException) {
+                show("Lỗi video: ${e.errorCodeName}")
+                addLog("Lỗi video ${e.errorCodeName}: ${e.cause?.message ?: e.message}")
+            }
         })
         player = p
         thread {
+            val host = gateway()
             // Lệnh bật xem trực tiếp của camera dùng app Viidure
             try {
-                val c = URL("http://192.168.169.1/app/enterrecorder").openConnection() as HttpURLConnection
+                val c = URL("http://$host/app/enterrecorder").openConnection() as HttpURLConnection
                 c.connectTimeout = 3000; c.readTimeout = 3000
                 c.inputStream.close()
             } catch (_: Exception) {}
+            val target = chooseUrl(host)
+            addLog("Mở luồng $target")
             main.post {
                 if (player === p) {
                     p.setMediaSource(RtspMediaSource.Factory().setForceUseRtpTcp(true).setTimeoutMs(5000)
-                        .createMediaSource(MediaItem.fromUri(url)))
+                        .createMediaSource(MediaItem.fromUri(target)))
                     p.prepare(); p.play()
                 }
             }
         }
+    }
+
+    /** Địa chỉ của camera trên Wi-Fi: cổng mặc định của mạng, không có thì dùng 192.168.169.1 */
+    private fun gateway(): String {
+        try {
+            val n = camNet ?: return "192.168.169.1"
+            val g = cm.getLinkProperties(n)?.routes?.firstOrNull { it.isDefaultRoute && it.gateway is java.net.Inet4Address }?.gateway
+            if (g != null) return g.hostAddress ?: "192.168.169.1"
+        } catch (_: Exception) {}
+        return "192.168.169.1"
+    }
+
+    /** Tự dò đường dẫn video (nếu bật), nhớ kết quả 10 phút để lần nối lại không dò lại. */
+    private fun chooseUrl(host: String): String {
+        val manual = prefs.getString("url", "rtsp://192.168.169.1:554")!!
+        if (!prefs.getBoolean("autoprobe", true)) return manual
+        val now = SystemClock.elapsedRealtime()
+        cachedUrl?.let { if (now - cachedAt < 600000L) return it }
+        if (probing || (probeFailAt != 0L && now - probeFailAt < 60000L)) return manual   // vừa dò xong mà hỏng thì 1 phút sau mới dò lại
+        probing = true
+        try {
+            val found = try { Probe.find(camNet, host) { addLog(it) } } catch (e: Exception) { addLog("Lỗi dò: ${e.message}"); null }
+            if (found != null) { cachedUrl = found; cachedAt = SystemClock.elapsedRealtime(); return found }
+            probeFailAt = SystemClock.elapsedRealtime()
+            addLog("Không dò ra đường dẫn, dùng địa chỉ nhập tay: $manual")
+            return manual
+        } finally { probing = false }
     }
 
     private fun onFrame(r: ImageReader) {
@@ -192,6 +274,7 @@ class AdasService : Service(), LocationListener {
 
     private fun readSigns(bmp: Bitmap) {
         val s = signs ?: return
+        if (!prefs.getBoolean("signs", true)) return
         if (!signBusy.compareAndSet(false, true)) return // đang bận thì bỏ khung này
         signThread.execute {
             try {
@@ -258,6 +341,7 @@ class AdasService : Service(), LocationListener {
 
     private fun say(text: String, urgent: Boolean) {
         if (urgent) tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 400)
+        if (!prefs.getBoolean("voice", true)) { if (!urgent) tone.startTone(ToneGenerator.TONE_PROP_BEEP, 150); return }
         tts?.speak(text, if (urgent) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null, text)
     }
 

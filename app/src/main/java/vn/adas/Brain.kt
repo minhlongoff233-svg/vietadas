@@ -15,6 +15,8 @@ class Brain(@Volatile var limit: Int, private val say: (String, Boolean) -> Unit
     private var danger = 0
     private var stopSince = 0L
     private var refH = 0f
+    /** Nút bật/tắt từng tính năng; mặc định bật hết. */
+    @Volatile var on: (String) -> Boolean = { true }
 
     private fun once(key: String, gapMs: Long, text: String, urgent: Boolean = false) {
         val now = SystemClock.elapsedRealtime()
@@ -24,7 +26,7 @@ class Brain(@Volatile var limit: Int, private val say: (String, Boolean) -> Unit
     /** speed: km/h, âm nghĩa là chưa có GPS */
     fun update(objs: List<Obj>, speed: Float) {
         val now = SystemClock.elapsedRealtime()
-        if (speed > limit) once("speed", 20000, "Bạn đang chạy quá tốc độ")
+        if (on("speed") && speed > limit) once("speed", 20000, "Bạn đang chạy quá tốc độ")
 
         // Vật nằm trong làn của mình: tâm ở giữa khung hình
         val lead = objs.filter { (it.label in vehicles || it.label == "person") && it.box.centerX() in 0.32f..0.68f && it.box.bottom > 0.45f }
@@ -44,9 +46,9 @@ class Brain(@Volatile var limit: Int, private val say: (String, Boolean) -> Unit
             val ttc = if (growth > 0.05f) 1f / growth else 99f
             danger = if (ttc < 2.5f && h > 0.12f) danger + 1 else 0
             val who = if (lead.label == "person") "người" else "xe"
-            if (danger >= 2) once("fcw", 4000, "Nguy hiểm, phanh", true)
-            else if (h > 0.45f && speed > 25) once("close", 10000, "Giữ khoảng cách với $who phía trước")
-            else if (lead.label == "person" && h > 0.2f) once("person", 8000, "Chú ý người đi bộ")
+            if (danger >= 2) { if (on("fcw")) once("fcw", 4000, "Nguy hiểm, phanh", true) }
+            else if (h > 0.45f && speed > 25) { if (on("fcw")) once("close", 10000, "Giữ khoảng cách với $who phía trước") }
+            else if (lead.label == "person" && h > 0.2f) { if (on("person")) once("person", 8000, "Chú ý người đi bộ") }
         } else danger = 0
 
         // Đèn đỏ / kẹt xe: xe trước đã đi
@@ -54,11 +56,11 @@ class Brain(@Volatile var limit: Int, private val say: (String, Boolean) -> Unit
             if (stopSince == 0L) stopSince = now
             val h = lead?.box?.height() ?: 0f
             if (now - stopSince < 3000) refH = h
-            else if (refH > 0.15f && h < refH * 0.7f) { once("go", 15000, "Xe phía trước đã di chuyển"); refH = 0f }
+            else if (refH > 0.15f && h < refH * 0.7f) { if (on("go")) once("go", 15000, "Xe phía trước đã di chuyển"); refH = 0f }
         } else { stopSince = 0L; refH = 0f }
 
-        if (objs.any { it.label == "traffic light" && it.box.centerX() in 0.2f..0.8f && it.box.height() > 0.04f })
+        if (on("light") && objs.any { it.label == "traffic light" && it.box.centerX() in 0.2f..0.8f && it.box.height() > 0.04f })
             once("light", 30000, "Phía trước có đèn giao thông")
-        if (objs.any { it.label == "stop sign" }) once("stop", 30000, "Phía trước có biển dừng")
+        if (on("light") && objs.any { it.label == "stop sign" }) once("stop", 30000, "Phía trước có biển dừng")
     }
 }
