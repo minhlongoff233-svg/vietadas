@@ -12,7 +12,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Lay ma nguon (kho dung kieu ma sha256 nen khong dung actions/checkout)
+        run: git clone --depth 1 "https://github.com/${GITHUB_REPOSITORY}" .
 
       - uses: actions/setup-java@v4
         with:
@@ -43,7 +44,8 @@ jobs:
       - name: Dang ban phat hanh de tai ve
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk VietADAS.apk
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest VietADAS.apk --title "VietADAS" --notes "Ban dung tu dong, lan chay ${{ github.run_number }}" --target ${{ github.sha }}
+          gh release create latest VietADAS.apk --title "VietADAS" --notes "Ban dung tu dong, lan chay ${{ github.run_number }}" --target main
