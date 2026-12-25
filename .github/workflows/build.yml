@@ -33,8 +33,14 @@ jobs:
             "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float32/1/efficientdet_lite0.tflite"
           ls -l app/src/main/assets
 
-      - name: Dung APK
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
+      - name: Dung APK (tu thu lai neu kho thu vien bao qua tai)
+        run: |
+          for n in 1 2 3 4 5; do
+            gradle :app:assembleDebug --no-daemon --stacktrace && exit 0
+            echo "Lan $n loi, doi 60 giay roi thu lai"
+            sleep 60
+          done
+          exit 1
 
       - uses: actions/upload-artifact@v4
         with:
