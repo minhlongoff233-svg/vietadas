@@ -1,0 +1,49 @@
+name: Build VietADAS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Tai hai mo hinh
+        run: |
+          mkdir -p app/src/main/assets
+          curl -L --fail --retry 3 -o app/src/main/assets/signs.onnx \
+            "https://huggingface.co/star092304/traffic-sign-detection-vietnam-yolo/resolve/main/best.onnx"
+          curl -L --fail --retry 3 -o app/src/main/assets/model.tflite \
+            "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float32/1/efficientdet_lite0.tflite"
+          ls -l app/src/main/assets
+
+      - name: Dung APK
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VietADAS-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Dang ban phat hanh de tai ve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk VietADAS.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest VietADAS.apk --title "VietADAS" --notes "Ban dung tu dong, lan chay ${{ github.run_number }}" --target ${{ github.sha }}
